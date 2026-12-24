@@ -1,7 +1,7 @@
 name: iOS IPA
 
-# Build an installable iPhone IPA after every update to main, and keep a manual
-# device/simulator option for on-demand builds.
+# Build an installable iPhone IPA after every update to main, with selectable
+# macOS runner pools for manual retries when a hosted runner queue is congested.
 on:
   push:
     branches:
@@ -16,6 +16,16 @@ on:
         options:
           - device
           - simulator
+      runner:
+        description: macOS runner pool (switch this on a retry if the queue is stuck)
+        required: true
+        default: macos-15-intel
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-14
+          - macos-latest
 
 permissions:
   contents: read
@@ -31,7 +41,7 @@ env:
 jobs:
   ios-build:
     timeout-minutes: 60
-    runs-on: macos-15-intel
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v5
 
