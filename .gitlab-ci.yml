@@ -1,0 +1,17 @@
+stages:
+  - validate
+
+mcp-node-check:
+  stage: validate
+  image: node:22-alpine
+  before_script:
+    - cd mcp
+    - npm install --ignore-scripts
+  script:
+    - npm run check
+    - npm test
+  rules:
+    - changes:
+        - mcp/**/*
+        - render.yaml
+        - .gitlab-ci.yml
