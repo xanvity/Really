@@ -1,7 +1,11 @@
 name: iOS IPA
 
-# Manual trigger only so private repo runs never burn macOS Actions minutes on normal pushes.
+# Build an installable iPhone IPA after every update to main, and keep a manual
+# device/simulator option for on-demand builds.
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       target:
@@ -16,19 +20,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rustudio-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_INCREMENTAL: 0
+  BUILD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'device' }}
 
 jobs:
   ios-build:
-    timeout-minutes: 45
+    timeout-minutes: 60
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Select Rust iOS target
+        uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ inputs.target == 'simulator' && 'aarch64-apple-ios-sim' || 'aarch64-apple-ios' }}
+          targets: ${{ env.BUILD_TARGET == 'simulator' && 'aarch64-apple-ios-sim' || 'aarch64-apple-ios' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -40,7 +50,7 @@ jobs:
           IOS_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           chmod +x tools/ios/bundle.sh
-          if [ "${{ inputs.target }}" = "simulator" ]; then
+          if [ "$BUILD_TARGET" = "simulator" ]; then
             tools/ios/bundle.sh --sim
           else
             tools/ios/bundle.sh
@@ -48,24 +58,30 @@ jobs:
 
       - name: Verify bundle
         run: |
-          if [ "${{ inputs.target }}" = "simulator" ]; then
+          if [ "$BUILD_TARGET" = "simulator" ]; then
+            test -x target/ios/Rustudio-sim.app/Rustudio
             file target/ios/Rustudio-sim.app/Rustudio | grep -q 'arm64'
             test -f target/ios/Rustudio-sim.app/api-dump.json
             test -f target/ios/Rustudio-sim.app/Info.plist
             (cd target/ios && ditto -c -k --keepParent Rustudio-sim.app rustudio-ios-sim.zip)
           else
-            IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+            IPA=$(find target/ios -maxdepth 1 -type f -name 'rustudio-*-ios.ipa' -print -quit)
+            test -n "$IPA"
             test -f "$IPA"
+            unzip -t "$IPA"
             unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
             unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
             unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
             PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)
             echo "$PLIST" | grep -q 'UILaunchStoryboardName'
             echo "$PLIST" | grep -q 'UIFileSharingEnabled'
+            echo "Built IPA: $IPA" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload iOS build
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.target == 'simulator' && 'rustudio-ios-simulator' || 'rustudio-ios-ipa' }}
-          path: ${{ inputs.target == 'simulator' && 'target/ios/rustudio-ios-sim.zip' || 'target/ios/rustudio-*-ios.ipa' }}
-          retention-days: 14
+          name: ${{ env.BUILD_TARGET == 'simulator' && 'rustudio-ios-simulator' || 'rustudio-ios-ipa' }}
+          path: ${{ env.BUILD_TARGET == 'simulator' && 'target/ios/rustudio-ios-sim.zip' || 'target/ios/rustudio-*-ios.ipa' }}
+          if-no-files-found: error
+          retention-days: 30
