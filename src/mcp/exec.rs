@@ -1263,8 +1263,8 @@ impl Editor {
         let mut total = 1usize;
         for i in 0..count {
             let (dx, dy, dz, yaw, pitch) = match pattern {
-                "linear" => (i as f64 * spacing, 0.0, 0.0, 0.0),
-                "grid" => ((i % columns) as f64 * spacing, 0.0, (i / columns) as f64 * spacing, 0.0),
+                "linear" => (i as f64 * spacing, 0.0, 0.0, 0.0, 0.0),
+                "grid" => ((i % columns) as f64 * spacing, 0.0, (i / columns) as f64 * spacing, 0.0, 0.0),
                 "radial" => {
                     let angle = std::f64::consts::TAU * i as f64 / count as f64;
                     (angle.cos() * radius, 0.0, angle.sin() * radius, angle.to_degrees() + 90.0, 0.0)
@@ -1274,7 +1274,7 @@ impl Editor {
                     let r = if pattern == "spiral" { radius + i as f64 * spacing / 12.0 } else { radius };
                     (angle.cos() * r, i as f64 * rise, angle.sin() * r, angle.to_degrees() + 90.0, 0.0)
                 }
-                "staircase" => (i as f64 * spacing, i as f64 * rise, 0.0, 0.0),
+                "staircase" => (i as f64 * spacing, i as f64 * rise, 0.0, 0.0, 0.0),
                 "curve" => {
                     let p = curve_points.expect("validated curve points");
                     let t = if count <= 1 { 0.0 } else { i as f64 / (count - 1) as f64 };
