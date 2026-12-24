@@ -73,6 +73,8 @@ impl Editor {
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
+            "validate_scripts" => self.mcp_validate_scripts(a, false).map(Into::into),
+            "diagnose_place" => self.mcp_validate_scripts(a, true).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
@@ -627,6 +629,116 @@ impl Editor {
             "total_lines": total_lines,
             "truncated": truncated,
             "output": output,
+        })))
+    }
+
+    fn mcp_validate_scripts(&self, a: &J, audit: bool) -> R<ToolResult> {
+        use rustudio_engine::bytecode_dump::{self, BytecodeDumpOptions};
+
+        let root = self.mcp_resolve(s(a, "path").unwrap_or("game"))?;
+        let limit = num(a, "limit").map_or(200, |n| n.clamp(1.0, 1000.0) as usize);
+        let opts = BytecodeDumpOptions {
+            opt_level: 1,
+            debug_level: 1,
+            type_info_level: 1,
+            dump_code: false,
+            dump_lines: false,
+            dump_source: false,
+            dump_locals: false,
+            dump_remarks: false,
+            dump_types: false,
+            dump_constants: false,
+        };
+
+        let mut scripts = 0usize;
+        let mut compile_errors = 0usize;
+        let mut findings = Vec::new();
+        let mut total_findings = 0usize;
+        let mut add = |severity: &str, kind: &str, path: &str, line: Option<usize>, message: String, evidence: Option<String>| {
+            total_findings += 1;
+            if findings.len() < limit {
+                findings.push(json!({
+                    "severity": severity,
+                    "kind": kind,
+                    "path": path,
+                    "line": line,
+                    "message": message,
+                    "evidence": evidence,
+                }));
+            }
+        };
+
+        for inst in self.game.doc.dom.descendants() {
+            let r = inst.referent();
+            if !self.game.doc.is_descendant_of(r, root) && r != root {
+                continue;
+            }
+            if !rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
+                continue;
+            }
+            let Some(Variant::String(src)) = self.game.doc.prop(r, "Source") else { continue };
+            scripts += 1;
+            let path = tree::path(&self.game.doc, r);
+            if src.trim().is_empty() {
+                if audit {
+                    add("warning", "empty_script", &path, None, "Script has no source code".into(), None);
+                }
+                continue;
+            }
+
+            if let Err(err) = bytecode_dump::compile_dump(&src, &opts) {
+                compile_errors += 1;
+                add("error", "compile_error", &path, Some(err.line), err.message, None);
+            }
+
+            if audit {
+                for (index, line) in src.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.contains("wait()") || trimmed.contains("wait(") {
+                        add(
+                            "info",
+                            "legacy_wait",
+                            &path,
+                            Some(index + 1),
+                            "Legacy wait() may introduce inconsistent scheduling; review whether task.wait() or an event-driven wait is more appropriate.".into(),
+                            Some(trimmed.chars().take(240).collect()),
+                        );
+                    }
+                    if trimmed.contains("while true do") {
+                        let nearby = src.lines().skip(index + 1).take(12).collect::<Vec<_>>().join("\n");
+                        let lower = nearby.to_ascii_lowercase();
+                        let yields = lower.contains("task.wait")
+                            || lower.contains("heartbeat:wait")
+                            || lower.contains("stepped:wait")
+                            || lower.contains("renderstepped:wait")
+                            || lower.contains("event:wait")
+                            || lower.contains(":wait()");
+                        if !yields {
+                            add(
+                                "warning",
+                                "possible_busy_loop",
+                                &path,
+                                Some(index + 1),
+                                "while true do has no obvious yield in the next 12 lines; verify it cannot monopolize the Luau scheduler.".into(),
+                                Some(trimmed.chars().take(240).collect()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ToolResult::json(&json!({
+            "ok": compile_errors == 0,
+            "mode": if audit { "place_diagnostics" } else { "script_validation" },
+            "scope": tree::path(&self.game.doc, root),
+            "scripts_checked": scripts,
+            "compile_errors": compile_errors,
+            "findings_returned": findings.len(),
+            "findings_total": total_findings,
+            "truncated": total_findings > findings.len(),
+            "findings": findings,
+            "note": if audit { "Heuristic warnings are review signals, not confirmed runtime defects. Run Play tests and inspect Output for runtime behavior." } else { "Compilation checks syntax/compiler diagnostics only; it does not prove runtime behavior." }
         })))
     }
 
