@@ -105,6 +105,7 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "build_scene" => self.mcp_writable().and_then(|_| self.mcp_build_scene(a)).map(Into::into),
+            "extrude_mesh" => self.mcp_writable().and_then(|_| self.mcp_extrude_mesh(a)),
             "deform_mesh" => self.mcp_writable().and_then(|_| self.mcp_deform_mesh(a)),
             "generate_mesh" => self.mcp_writable().and_then(|_| self.mcp_generate_mesh(a)),
             "generate_geometry" => self.mcp_writable().and_then(|_| self.mcp_generate_geometry(a)).map(Into::into),
@@ -1332,6 +1333,118 @@ impl Editor {
             "undo": "The complete generated assembly is one undoable operation.",
             "placement": "World-space positions relative to center; radial and helix copies face outward."
         })))
+    }
+
+    /// Extrudes a validated convex 2D profile into a closed EditableMesh.
+    fn mcp_extrude_mesh(&mut self, a: &J) -> R<Step> {
+        let raw = a.get("profile").and_then(J::as_array).ok_or("profile must be an array of [x,y] points")?;
+        if !(3..=64).contains(&raw.len()) {
+            return Err("profile must contain between 3 and 64 points".into());
+        }
+        let mut profile = Vec::<[f64; 2]>::with_capacity(raw.len());
+        for (i, point) in raw.iter().enumerate() {
+            let p = point.as_array().ok_or_else(|| format!("profile[{i}] must be [x,y]"))?;
+            if p.len() != 2 { return Err(format!("profile[{i}] must contain exactly 2 numbers")); }
+            let x = p[0].as_f64().ok_or_else(|| format!("profile[{i}][0] must be numeric"))?;
+            let y = p[1].as_f64().ok_or_else(|| format!("profile[{i}][1] must be numeric"))?;
+            if !x.is_finite() || !y.is_finite() { return Err(format!("profile[{i}] must be finite")); }
+            profile.push([x,y]);
+        }
+        let mut area = 0.0;
+        for i in 0..profile.len() {
+            let p = profile[i];
+            let q = profile[(i+1)%profile.len()];
+            area += p[0]*q[1] - q[0]*p[1];
+        }
+        if area.abs() < 0.0001 { return Err("profile area is too small or degenerate".into()); }
+        let winding = area.signum();
+        let mut turn_sign = 0.0f64;
+        for i in 0..profile.len() {
+            let p = profile[i];
+            let q = profile[(i+1)%profile.len()];
+            let r = profile[(i+2)%profile.len()];
+            let cross = (q[0]-p[0])*(r[1]-q[1]) - (q[1]-p[1])*(r[0]-q[0]);
+            if cross.abs() < 0.000001 { continue; }
+            if turn_sign == 0.0 { turn_sign = cross.signum(); }
+            else if cross.signum() != turn_sign { return Err("profile must be convex and consistently ordered; concave/self-intersecting profiles are not supported yet".into()); }
+        }
+        if turn_sign == 0.0 { return Err("profile edges are degenerate".into()); }
+        if turn_sign != winding { return Err("profile winding is inconsistent".into()); }
+        let depth = num(a, "depth").ok_or("depth is required")?;
+        if !depth.is_finite() || depth <= 0.0 || depth > 2048.0 { return Err("depth must be between 0 and 2048 studs".into()); }
+        let vec3 = |key: &str, fallback: [f64; 3]| -> R<[f64; 3]> {
+            let Some(value) = a.get(key) else { return Ok(fallback) };
+            let values = value.as_array().ok_or_else(|| format!("{key} must be [x,y,z]"))?;
+            if values.len()!=3 { return Err(format!("{key} must contain exactly 3 numbers")); }
+            let mut out=[0.0;3];
+            for (i,v) in values.iter().enumerate() {
+                out[i]=v.as_f64().ok_or_else(|| format!("{key}[{i}] must be numeric"))?;
+                if !out[i].is_finite() { return Err(format!("{key}[{i}] must be finite")); }
+            }
+            Ok(out)
+        };
+        let center=vec3("center",[0.0,5.0,0.0])?;
+        let color=vec3("color",[0.35,0.65,0.95])?;
+        if color.iter().any(|v| !(0.0..=1.0).contains(v)) { return Err("color components must be between 0 and 1".into()); }
+        let name=s(a,"name").unwrap_or("ExtrudedMesh");
+        if name.len()>80 || name.chars().any(|c| c.is_control()) { return Err("name must be at most 80 characters and contain no control characters".into()); }
+        let lua_string=|value:&str| -> String {
+            let mut out=String::from("\"");
+            for ch in value.chars() {
+                match ch {
+                    '\\'=>out.push_str("\\\\"),
+                    '\"'=>out.push_str("\\\""),
+                    '\n'=>out.push_str("\\n"),
+                    '\r'=>out.push_str("\\r"),
+                    '\t'=>out.push_str("\\t"),
+                    c if c.is_control()=>out.push(' '),
+                    c=>out.push(c),
+                }
+            }
+            out.push('\"'); out
+        };
+        let n=|v:f64| format!("{v:.8}");
+        let points=profile.iter().map(|p| format!("{{{}, {}}}",n(p[0]),n(p[1]))).collect::<Vec<_>>().join(",");
+        let code=format!(r#"
+local AS=game:GetService("AssetService")
+local mesh=AS:CreateEditableMesh()
+local profile={{{points}}}
+local front,back={{}},{{}}
+local half={depth}*0.5
+for i,p in profile do
+    front[i]=mesh:AddVertex(Vector3.new(p[1],p[2],half))
+    back[i]=mesh:AddVertex(Vector3.new(p[1],p[2],-half))
+end
+local function tri(a,b,c) mesh:AddTriangle(a,b,c) end
+local n=#profile
+if {winding}>0 then
+    for i=2,n-1 do tri(front[1],front[i],front[i+1]); tri(back[1],back[i+1],back[i]) end
+    for i=1,n do
+        local j=i%n+1
+        tri(front[i],back[i],front[j])
+        tri(front[j],back[i],back[j])
+    end
+else
+    for i=2,n-1 do tri(front[1],front[i+1],front[i]); tri(back[1],back[i],back[i+1]) end
+    for i=1,n do
+        local j=i%n+1
+        tri(front[i],front[j],back[i])
+        tri(front[j],back[j],back[i])
+    end
+end
+local part=AS:CreateMeshPartAsync(Content.fromObject(mesh))
+part.Name={name}
+part.Anchored=true
+part.CanCollide=true
+part.Color=Color3.new({cr},{cg},{cb})
+part.Position=Vector3.new({cx},{cy},{cz})
+part.Parent=workspace
+print("MCP_MESH_EXTRUDED",part:GetFullName(),"vertices",#mesh:GetVertices(),"faces",#mesh:GetFaces(),"size",part.Size)
+"#,
+            points=points,depth=n(depth),winding=if winding>0.0 {1} else {-1},
+            name=lua_string(name),cr=n(color[0]),cg=n(color[1]),cb=n(color[2]),
+            cx=n(center[0]),cy=n(center[1]),cz=n(center[2]));
+        self.mcp_run_luau(&json!({"code":code,"target":"edit","timeout":60.0}))
     }
 
     /// Edits real MeshPart vertices with EditableMesh and applies the baked result.
