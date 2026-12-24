@@ -670,7 +670,7 @@ impl Editor {
 
         for inst in self.game.doc.dom.descendants() {
             let r = inst.referent();
-            if !self.game.doc.is_descendant_of(r, root) && r != root {
+            if !self.game.doc.is_ancestor(root, r) && r != root {
                 continue;
             }
             if !rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
