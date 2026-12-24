@@ -100,6 +100,7 @@ impl Editor {
             "run_luau" => self.mcp_run_luau(a),
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
+            "build_scene" => self.mcp_writable().and_then(|_| self.mcp_build_scene(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
@@ -881,6 +882,72 @@ impl Editor {
             ""
         };
         Ok(ToolResult::text(format!("Wrote {lines} lines to {}{live}", tree::path(&self.game.doc, r))))
+    }
+
+    fn mcp_scene_node(node: &J, depth: usize, count: &mut usize) -> R<crate::project::Snap> {
+        if depth > 64 {
+            return Err("Scene depth exceeds the 64-level limit".into());
+        }
+        *count += 1;
+        if *count > 2_000 {
+            return Err("Scene exceeds the 2,000-instance limit".into());
+        }
+        let class = req(node, "class")?;
+        if !class_exists(class) {
+            return Err(format!("{class:?} isn't a class name"));
+        }
+        if crate::project::is_service(class) || class == "DataModel" {
+            return Err(format!("{class} can't be created as a scene node"));
+        }
+        let empty = serde_json::Map::new();
+        let raw_props = node.get("properties").and_then(J::as_object).unwrap_or(&empty);
+        let (props, rename) = Self::mcp_resolve_props(class, raw_props)?;
+        let name = s(node, "name").map(str::to_owned).or(rename).unwrap_or_else(|| class.to_owned());
+        if name.trim().is_empty() || name.len() > 128 {
+            return Err("Every scene node name must contain 1–128 characters".into());
+        }
+        let mut children = Vec::new();
+        if let Some(items) = node.get("children") {
+            let items = items.as_array().ok_or("children must be an array")?;
+            if items.len() > 2_000 {
+                return Err("A node can't contain more than 2,000 direct children".into());
+            }
+            for child in items {
+                children.push(Self::mcp_scene_node(child, depth + 1, count)?);
+            }
+        }
+        Ok(crate::project::Snap {
+            name,
+            class: class.to_owned(),
+            props,
+            children,
+            origin: None,
+            keep_unknowns: false,
+            dom: None,
+        })
+    }
+
+    fn mcp_build_scene(&mut self, a: &J) -> R<ToolResult> {
+        let parent = match s(a, "parent") {
+            Some(path) => self.mcp_resolve(path)?,
+            None => self.game.doc.workspace().ok_or("no Workspace")?,
+        };
+        let root = a.get("root").ok_or("root: a scene node object")?;
+        let class = req(root, "class")?;
+        if class != "Model" && class != "Folder" {
+            return Err("The scene root must be a Model or Folder".into());
+        }
+        let mut count = 0;
+        let snap = Self::mcp_scene_node(root, 0, &mut count)?;
+        let created = project_apply::count(&snap);
+        let r = project_apply::create(&mut self.game.doc, parent, &snap)?;
+        let path = tree::path(&self.game.doc, r);
+        Ok(ToolResult::json(&json!({
+            "path": path,
+            "id": tree::id(r),
+            "instances_created": created,
+            "undo": "The complete scene was inserted as one undoable operation."
+        })))
     }
 
     fn mcp_create(&mut self, a: &J) -> R<ToolResult> {
