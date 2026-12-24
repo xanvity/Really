@@ -1,0 +1,18 @@
+{
+  "name": "rustudio-cloud-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Render-hosted Streamable HTTP MCP relay for live Rustudio editor sessions",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test",
+    "check": "node --check src/index.js && node --check src/relay.js && node --check src/protocol.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

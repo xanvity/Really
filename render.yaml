@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: rustudio-cloud-mcp
+    runtime: node
+    plan: free
+    rootDir: mcp
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
