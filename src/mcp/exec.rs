@@ -105,6 +105,7 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "build_scene" => self.mcp_writable().and_then(|_| self.mcp_build_scene(a)).map(Into::into),
+            "generate_mesh" => self.mcp_writable().and_then(|_| self.mcp_generate_mesh(a)),
             "generate_geometry" => self.mcp_writable().and_then(|_| self.mcp_generate_geometry(a)).map(Into::into),
             "analyze_model_quality" => self.mcp_analyze_model_quality(a).map(Into::into),
             "inspect_geometry" => self.mcp_inspect_geometry(a).map(Into::into),
@@ -1330,6 +1331,160 @@ impl Editor {
             "undo": "The complete generated assembly is one undoable operation.",
             "placement": "World-space positions relative to center; radial and helix copies face outward."
         })))
+    }
+
+    /// Builds native triangle geometry with EditableMesh, then creates a MeshPart.
+    fn mcp_generate_mesh(&mut self, a: &J) -> R<Step> {
+        let shape = req(a, "shape")?;
+        if !["sphere", "torus", "cylinder", "cone", "plane", "wave"].contains(&shape) {
+            return Err("shape must be sphere, torus, cylinder, cone, plane or wave".into());
+        }
+        let vec3 = |key: &str, fallback: [f64; 3]| -> R<[f64; 3]> {
+            let Some(value) = a.get(key) else { return Ok(fallback) };
+            let values = value.as_array().ok_or_else(|| format!("{key} must be [x,y,z]"))?;
+            if values.len() != 3 { return Err(format!("{key} must contain exactly 3 numbers")); }
+            let mut out = [0.0; 3];
+            for (i, v) in values.iter().enumerate() {
+                out[i] = v.as_f64().ok_or_else(|| format!("{key}[{i}] must be a number"))?;
+                if !out[i].is_finite() { return Err(format!("{key}[{i}] must be finite")); }
+            }
+            Ok(out)
+        };
+        let size = vec3("size", [8.0, 8.0, 8.0])?;
+        let center = vec3("center", [0.0, 5.0, 0.0])?;
+        if size.iter().any(|v| *v <= 0.0 || *v > 2048.0) {
+            return Err("size components must be positive and at most 2048 studs".into());
+        }
+        let segments = a.get("segments").and_then(J::as_u64).unwrap_or(32).clamp(3, 128) as usize;
+        let rings = a.get("rings").and_then(J::as_u64).unwrap_or(16).clamp(3, 128) as usize;
+        let vertex_count = match shape {
+            "sphere" => (rings + 1) * segments,
+            "torus" => rings * segments,
+            "cylinder" | "cone" => 2 * segments + 2,
+            _ => (rings + 1) * (segments + 1),
+        };
+        if vertex_count > 16_000 {
+            return Err("mesh exceeds the 16,000 vertex safety budget; lower segments or rings".into());
+        }
+        let amplitude = num(a, "amplitude").unwrap_or(size[1] * 0.12);
+        let frequency = num(a, "frequency").unwrap_or(2.0);
+        if !amplitude.is_finite() || !frequency.is_finite() {
+            return Err("amplitude and frequency must be finite".into());
+        }
+        let color = vec3("color", [0.35, 0.65, 0.95])?;
+        if color.iter().any(|v| !(0.0..=1.0).contains(v)) {
+            return Err("color components must be between 0 and 1".into());
+        }
+        let name = s(a, "name").unwrap_or("GeneratedMesh");
+        if name.len() > 80 || name.chars().any(|c| c.is_control()) {
+            return Err("name must be at most 80 characters and contain no control characters".into());
+        }
+        let lua_string = |value: &str| -> String {
+            let mut out = String::from("\"");
+            for ch in value.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c.is_control() => out.push(' '),
+                    c => out.push(c),
+                }
+            }
+            out.push('\"');
+            out
+        };
+        let n = |v: f64| format!("{v:.8}");
+        let code = format!(r#"
+local AS = game:GetService("AssetService")
+local mesh = AS:CreateEditableMesh()
+local function vertex(x,y,z) return mesh:AddVertex(Vector3.new(x,y,z)) end
+local function tri(a,b,c) mesh:AddTriangle(a,b,c) end
+local sx,sy,sz = {sx},{sy},{sz}
+local seg,rng = {segments},{rings}
+local shape = "{shape}"
+if shape == "sphere" then
+    for i=0,rng do
+        local theta=math.pi*i/rng
+        for j=0,seg-1 do
+            local phi=2*math.pi*j/seg
+            vertex(sx*0.5*math.sin(theta)*math.cos(phi),sy*0.5*math.cos(theta),sz*0.5*math.sin(theta)*math.sin(phi))
+        end
+    end
+    for i=0,rng-1 do for j=0,seg-1 do
+        local a=i*seg+j+1
+        local b=(i+1)*seg+j+1
+        local an=i*seg+((j+1)%seg)+1
+        local bn=(i+1)*seg+((j+1)%seg)+1
+        if i>0 then tri(a,an,b) end
+        if i<rng-1 then tri(b,an,bn) end
+    end end
+elseif shape == "torus" then
+    local major=math.min(sx,sz)*0.32
+    local minor=math.min(sx,sy,sz)*0.16
+    for i=0,rng-1 do for j=0,seg-1 do
+        local u=2*math.pi*j/seg
+        local v=2*math.pi*i/rng
+        vertex((major+minor*math.cos(v))*math.cos(u),minor*math.sin(v),(major+minor*math.cos(v))*math.sin(u))
+    end end
+    for i=0,rng-1 do for j=0,seg-1 do
+        local a=i*seg+j+1
+        local b=i*seg+((j+1)%seg)+1
+        local c=((i+1)%rng)*seg+j+1
+        local d=((i+1)%rng)*seg+((j+1)%seg)+1
+        tri(a,c,b); tri(b,c,d)
+    end end
+elseif shape == "cylinder" or shape == "cone" then
+    local rx,rz=sx*0.5,sz*0.5
+    local bottom,top={{}},{{}}
+    for j=0,seg-1 do
+        local ang=2*math.pi*j/seg
+        bottom[j+1]=vertex(rx*math.cos(ang),-sy*0.5,rz*math.sin(ang))
+        local tx,tz=rx,rz
+        if shape=="cone" then tx,tz=0.001,0.001 end
+        top[j+1]=vertex(tx*math.cos(ang),sy*0.5,tz*math.sin(ang))
+    end
+    local cb=vertex(0,-sy*0.5,0); local ct=vertex(0,sy*0.5,0)
+    for j=1,seg do
+        local k=j%seg+1
+        tri(bottom[j],top[j],bottom[k]); tri(top[j],top[k],bottom[k])
+        tri(cb,bottom[k],bottom[j]); tri(ct,top[j],top[k])
+    end
+else
+    local grid={{}}
+    for i=0,rng do
+        grid[i+1]={{}}
+        for j=0,seg do
+            local x=(j/seg-0.5)*sx
+            local z=(i/rng-0.5)*sz
+            local y=0
+            if shape=="wave" then
+                y={amplitude}*math.sin(x*{frequency}*2*math.pi/sx)*math.cos(z*{frequency}*2*math.pi/sz)
+            end
+            grid[i+1][j+1]=vertex(x,y,z)
+        end
+    end
+    for i=1,rng do for j=1,seg do
+        local a=grid[i][j]; local b=grid[i][j+1]
+        local c=grid[i+1][j]; local d=grid[i+1][j+1]
+        tri(a,c,b); tri(b,c,d)
+    end end
+end
+local part=AS:CreateMeshPartAsync(Content.fromObject(mesh))
+part.Name={name}
+part.Anchored=true
+part.CanCollide=true
+part.Color=Color3.new({cr},{cg},{cb})
+part.Position=Vector3.new({cx},{cy},{cz})
+part.Parent=workspace
+print("MCP_MESH_CREATED",part:GetFullName(),"vertices",#mesh:GetVertices(),"faces",#mesh:GetFaces(),"size",part.Size)
+"#,
+            sx=n(size[0]),sy=n(size[1]),sz=n(size[2]),segments=segments,rings=rings,
+            shape=shape,amplitude=n(amplitude),frequency=n(frequency),
+            cr=n(color[0]),cg=n(color[1]),cb=n(color[2]),
+            cx=n(center[0]),cy=n(center[1]),cz=n(center[2]),name=lua_string(name));
+        self.mcp_run_luau(&json!({"code": code, "target": "edit", "timeout": 60.0}))
     }
 
     /// Static model health audit; AABB overlaps are deliberately reported as candidates.
