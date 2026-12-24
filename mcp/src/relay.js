@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   MCP_PROTOCOL_VERSION,
+  MAX_BODY_BYTES,
   bearerToken,
   clientNameFrom,
   isNotification,
   jsonRpcError,
-  jsonRpcResult,
   validSessionId
 } from "./protocol.js";
 
@@ -108,12 +108,12 @@ export class RustudioRelay {
           if (!pending) break;
           session.pending.delete(message.id);
           clearTimeout(pending.timer);
-          pending.resolve(message.response ?? jsonRpcError(null, -32603, "Rustudio returned an empty response"));
+          pending.resolve(message.response ?? jsonRpcError(pending.rpcId, -32603, "Rustudio returned an empty response"));
           break;
         }
         case "auth_decision":
-          // This relay uses the editor's own token and confirmation controls.
-          // OAuth pairing is intentionally not advertised by this first version.
+          // Authentication is handled by the session bearer token in this relay.
+          // The editor's own confirmation settings still govern write operations.
           break;
         case "revoke_client":
           if (session && typeof message.client_id === "string") {
@@ -165,12 +165,6 @@ export class RustudioRelay {
     }
 
     const requestId = randomUUID();
-    if (message.method === "initialize") {
-      const clientId = randomUUID();
-      session.clients.set(clientId, { id: clientId, name: clientName });
-      this.pushClients(session);
-    }
-
     const response = new Promise((resolve) => {
       const timer = setTimeout(() => {
         session.pending.delete(requestId);
@@ -209,8 +203,16 @@ export class RustudioRelay {
       return;
     }
 
+    const clientSessionId = request.headers["mcp-session-id"]?.toString();
+    if (request.method === "DELETE") {
+      if (clientSessionId) session.clients.delete(clientSessionId);
+      this.pushClients(session);
+      response.writeHead(200, { "Cache-Control": "no-store" });
+      response.end();
+      return;
+    }
     if (request.method !== "POST") {
-      response.writeHead(request.method === "GET" ? 405 : 404, {
+      response.writeHead(405, {
         "Allow": "POST, DELETE",
         "Cache-Control": "no-store"
       });
@@ -221,7 +223,7 @@ export class RustudioRelay {
     let body = "";
     for await (const chunk of request) {
       body += chunk;
-      if (Buffer.byteLength(body) > 4 * 1024 * 1024) {
+      if (Buffer.byteLength(body) > MAX_BODY_BYTES) {
         this.writeJson(response, 413, { error: "MCP request body is too large" });
         return;
       }
@@ -239,13 +241,21 @@ export class RustudioRelay {
       return;
     }
 
+    let assignedSessionId = clientSessionId;
+    if (message.method === "initialize") {
+      assignedSessionId = randomUUID();
+      session.clients.set(assignedSessionId, {
+        id: assignedSessionId,
+        name: clientNameFrom(message)
+      });
+      this.pushClients(session);
+    }
     const clientName = request.headers["x-mcp-client-name"]?.toString().slice(0, 100) ||
-      (message.method === "initialize" ? clientNameFrom(message) : "MCP client");
+      session.clients.get(assignedSessionId)?.name ||
+      "MCP client";
     session.lastSeen = Date.now();
 
     if (isNotification(message)) {
-      // Rustudio's relay protocol still returns a response frame for notifications.
-      // Forward it asynchronously and acknowledge the HTTP notification now.
       void this.forward(session, message, clientName);
       response.writeHead(202, { "Cache-Control": "no-store" });
       response.end();
@@ -254,9 +264,14 @@ export class RustudioRelay {
 
     try {
       const result = await this.forward(session, message, clientName);
-      this.writeJson(response, 200, result, {
-        "Mcp-Protocol-Version": MCP_PROTOCOL_VERSION
-      });
+      const protocolVersion = result?.result?.protocolVersion ||
+        request.headers["mcp-protocol-version"] ||
+        MCP_PROTOCOL_VERSION;
+      const headers = { "Mcp-Protocol-Version": protocolVersion };
+      if (message.method === "initialize" && assignedSessionId) {
+        headers["Mcp-Session-Id"] = assignedSessionId;
+      }
+      this.writeJson(response, 200, result, headers);
     } catch (error) {
       this.writeJson(response, 502, jsonRpcError(message.id, -32603, error.message || "Relay failure"));
     }
