@@ -105,6 +105,8 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "build_scene" => self.mcp_writable().and_then(|_| self.mcp_build_scene(a)).map(Into::into),
+            "inspect_geometry" => self.mcp_inspect_geometry(a).map(Into::into),
+            "batch_set_properties" => self.mcp_writable().and_then(|_| self.mcp_batch_set_properties(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
@@ -1192,6 +1194,105 @@ impl Editor {
             "id": tree::id(r),
             "instances_created": created,
             "undo": "The complete scene was inserted as one undoable operation."
+        })))
+    }
+
+    /// World-space geometry and structural summary for a model subtree.
+    fn mcp_inspect_geometry(&self, a: &J) -> R<ToolResult> {
+        let r = self.mcp_resolve(req(a, "path")?)?;
+        let path = tree::path(&self.game.doc, r);
+        let (lo, hi) = crate::toolbox::insert::aabb(&self.game.doc.dom, &[r])
+            .ok_or_else(|| format!("{path} contains no measurable BaseParts"))?;
+        let mut classes = std::collections::BTreeMap::<String, usize>::new();
+        let mut parts = 0usize;
+        let mut mesh_parts = 0usize;
+        let mut unions = 0usize;
+        let mut anchored = 0usize;
+        let mut collidable = 0usize;
+        for item in self.game.doc.dom.descendants() {
+            let item_ref = item.referent();
+            if item_ref != r && !self.game.doc.is_ancestor(r, item_ref) {
+                continue;
+            }
+            *classes.entry(item.class.to_string()).or_default() += 1;
+            if !rustudio_core::doc::is_a(item.class.as_str(), "BasePart") {
+                continue;
+            }
+            parts += 1;
+            if rustudio_core::doc::is_a(item.class.as_str(), "MeshPart") {
+                mesh_parts += 1;
+            }
+            if item.class.as_str() == "UnionOperation" {
+                unions += 1;
+            }
+            if matches!(item.properties.get(&"Anchored".into()), Some(Variant::Bool(true))) {
+                anchored += 1;
+            }
+            if matches!(item.properties.get(&"CanCollide".into()), Some(Variant::Bool(true))) {
+                collidable += 1;
+            }
+        }
+        let size = hi - lo;
+        let center = (lo + hi) * 0.5;
+        Ok(ToolResult::json(&json!({
+            "path": path,
+            "class_counts": classes,
+            "parts": parts,
+            "mesh_parts": mesh_parts,
+            "union_operations": unions,
+            "anchored_parts": anchored,
+            "collidable_parts": collidable,
+            "bounds_world": {
+                "min": lo.to_array(),
+                "max": hi.to_array(),
+                "size": size.to_array(),
+                "center": center.to_array()
+            }
+        })))
+    }
+
+    /// Validates every target/property pair before applying a single undoable batch.
+    fn mcp_batch_set_properties(&mut self, a: &J) -> R<ToolResult> {
+        let items = a.get("items").and_then(J::as_array)
+            .ok_or("items must be an array of {path, properties} objects")?;
+        if items.is_empty() || items.len() > 500 {
+            return Err("items must contain between 1 and 500 targets".into());
+        }
+        let mut changes = Vec::new();
+        let mut touched = Vec::<String>::new();
+        for (index, item) in items.iter().enumerate() {
+            let path = item.get("path").and_then(J::as_str)
+                .ok_or_else(|| format!("items[{index}].path must be an instance path or id"))?;
+            let r = self.mcp_resolve(path)?;
+            let class = self.game.doc.class_of(r).ok_or_else(|| format!("items[{index}] target no longer exists"))?.to_string();
+            let props = item.get("properties").and_then(J::as_object)
+                .ok_or_else(|| format!("items[{index}].properties must be an object"))?;
+            if props.is_empty() {
+                return Err(format!("items[{index}].properties cannot be empty"));
+            }
+            if props.contains_key("Source") {
+                return Err("batch_set_properties is for modeling properties; use set_source for script edits".into());
+            }
+            let (sets, rename) = Self::mcp_resolve_props(&class, props)?;
+            if rename.is_some() {
+                return Err("batch_set_properties does not rename instances; use move_instance for renames".into());
+            }
+            for (key, value) in sets {
+                touched.push(format!("{path}.{key}"));
+                changes.push((r, ustr(&key), value));
+            }
+        }
+        if changes.is_empty() {
+            return Err("No property changes were supplied".into());
+        }
+        let count = changes.len();
+        self.game.doc.set_props("Batch modeling edit (MCP)", changes, None);
+        self.mcp_flush_live_edits();
+        Ok(ToolResult::json(&json!({
+            "targets": items.len(),
+            "properties_set": count,
+            "undo": "All property changes are one undoable operation.",
+            "changed": touched
         })))
     }
 
