@@ -86,7 +86,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Searches every script's Source for a substring (case-sensitive); returns path:line: text for each match.",
         r#"{"pattern": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200 matches"}}"#, ["pattern"]),
     tool!("validate_scripts", Read, false, false,
-        "Compile every Luau script in the open place with the Luau compiler without changing anything. Returns per-script syntax/type compile errors with exact line numbers plus totals. Use after edits and before claiming a fix is verified.",
+        "Compile every Luau script in the open place with the Luau compiler without changing anything. Returns per-script Luau compiler errors with exact line numbers plus totals. This is syntax/compiler validation, not Roblox API type analysis. Use after edits and before claiming a fix is verified.",
         r#"{"path": {"type": "string", "description": "Optional subtree path to validate; defaults to game"}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum diagnostics returned (default 200)"}}"#, []),
     tool!("diagnose_place", Read, false, false,
         "Run a read-only health audit of the open place. Compiles scripts and flags concrete compiler errors, empty scripts, tight while-true loops without an obvious yield, and legacy wait() calls for review. Returns severity, paths, line numbers, evidence, counts, and suggested next investigation steps. Heuristic findings are review signals, not proof of runtime bugs.",
