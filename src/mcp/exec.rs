@@ -1262,17 +1262,17 @@ impl Editor {
         let mut children = Vec::with_capacity(count);
         let mut total = 1usize;
         for i in 0..count {
-            let (dx, dy, dz, yaw) = match pattern {
+            let (dx, dy, dz, yaw, pitch) = match pattern {
                 "linear" => (i as f64 * spacing, 0.0, 0.0, 0.0),
                 "grid" => ((i % columns) as f64 * spacing, 0.0, (i / columns) as f64 * spacing, 0.0),
                 "radial" => {
                     let angle = std::f64::consts::TAU * i as f64 / count as f64;
-                    (angle.cos() * radius, 0.0, angle.sin() * radius, angle.to_degrees() + 90.0)
+                    (angle.cos() * radius, 0.0, angle.sin() * radius, angle.to_degrees() + 90.0, 0.0)
                 }
                 "spiral" | "helix" => {
                     let angle = std::f64::consts::TAU * i as f64 / 12.0;
                     let r = if pattern == "spiral" { radius + i as f64 * spacing / 12.0 } else { radius };
-                    (angle.cos() * r, i as f64 * rise, angle.sin() * r, angle.to_degrees() + 90.0)
+                    (angle.cos() * r, i as f64 * rise, angle.sin() * r, angle.to_degrees() + 90.0, 0.0)
                 }
                 "staircase" => (i as f64 * spacing, i as f64 * rise, 0.0, 0.0),
                 "curve" => {
@@ -1289,7 +1289,8 @@ impl Editor {
                             + 3.0*t*t*(p[3][axis]-p[2][axis])
                     });
                     let yaw = tangent[0].atan2(tangent[2]).to_degrees();
-                    (point[0] - center[0], point[1] - center[1], point[2] - center[2], yaw)
+                    let pitch = tangent[1].atan2((tangent[0] * tangent[0] + tangent[2] * tangent[2]).sqrt()).to_degrees();
+                    (point[0] - center[0], point[1] - center[1], point[2] - center[2], yaw, pitch)
                 }
                 _ => unreachable!(),
             };
@@ -1303,7 +1304,7 @@ impl Editor {
                 center[2] + base_pos[2] + dz
             ]));
             transform.insert("rotation".into(), json!([
-                base_rot[0], base_rot[1] + yaw, base_rot[2]
+                base_rot[0] + pitch, base_rot[1] + yaw, base_rot[2]
             ]));
             children.push(Self::mcp_scene_node(&node, 1, &mut total)?);
         }
