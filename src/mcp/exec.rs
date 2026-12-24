@@ -1211,8 +1211,8 @@ impl Editor {
         }
         let template = a.get("template").ok_or("template must be a scene-node object")?;
         let class = req(template, "class")?;
-        if !rustudio_core::doc::is_a(class, "BasePart") && class != "Model" {
-            return Err("template root must be a BasePart or Model".into());
+        if !rustudio_core::doc::is_a(class, "BasePart") {
+            return Err("template root must be a BasePart (Part, MeshPart, WedgePart, etc.); use build_scene for complete nested models".into());
         }
         let vec3 = |value: Option<&J>, fallback: [f64; 3], label: &str| -> R<[f64; 3]> {
             let Some(value) = value else { return Ok(fallback) };
