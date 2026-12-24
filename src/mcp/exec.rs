@@ -105,6 +105,7 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "build_scene" => self.mcp_writable().and_then(|_| self.mcp_build_scene(a)).map(Into::into),
+            "deform_mesh" => self.mcp_writable().and_then(|_| self.mcp_deform_mesh(a)),
             "generate_mesh" => self.mcp_writable().and_then(|_| self.mcp_generate_mesh(a)),
             "generate_geometry" => self.mcp_writable().and_then(|_| self.mcp_generate_geometry(a)).map(Into::into),
             "analyze_model_quality" => self.mcp_analyze_model_quality(a).map(Into::into),
@@ -1331,6 +1332,104 @@ impl Editor {
             "undo": "The complete generated assembly is one undoable operation.",
             "placement": "World-space positions relative to center; radial and helix copies face outward."
         })))
+    }
+
+    /// Edits real MeshPart vertices with EditableMesh and applies the baked result.
+    fn mcp_deform_mesh(&mut self, a: &J) -> R<Step> {
+        let path = req(a, "path")?;
+        let r = self.mcp_resolve(path)?;
+        let class = self.game.doc.class_of(r).ok_or("target no longer exists")?;
+        if class != "MeshPart" {
+            return Err(format!("deform_mesh requires a MeshPart, not {class}"));
+        }
+        let operation = req(a, "operation")?;
+        if !["wave", "twist", "taper", "inflate", "noise", "smooth"].contains(&operation) {
+            return Err("operation must be wave, twist, taper, inflate, noise or smooth".into());
+        }
+        let strength = num(a, "strength").unwrap_or(1.0);
+        let frequency = num(a, "frequency").unwrap_or(1.0);
+        if !strength.is_finite() || !frequency.is_finite() {
+            return Err("strength and frequency must be finite".into());
+        }
+        let iterations = a.get("iterations").and_then(J::as_u64).unwrap_or(1).clamp(1, 5);
+        let path = tree::path(&self.game.doc, r);
+        let lua_string = |value: &str| -> String {
+            let mut out = String::from("\"");
+            for ch in value.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c.is_control() => out.push(' '),
+                    c => out.push(c),
+                }
+            }
+            out.push('\"');
+            out
+        };
+        let n = |v: f64| format!("{v:.8}");
+        let instance_path = if path == "game" { "game".to_owned() } else { format!("game.{path}") };
+        let code = format!(r#"
+local target = {target}
+assert(target and target:IsA("MeshPart"), "MeshPart target could not be resolved")
+local AS = game:GetService("AssetService")
+local mesh = AS:CreateEditableMeshAsync(target.MeshContent)
+local ids = mesh:GetVertices()
+assert(#ids > 0, "MeshPart has no editable vertices or its mesh content is unavailable")
+local strength,frequency = {strength},{frequency}
+local operation = "{operation}"
+local function deform(p)
+    if operation == "wave" then
+        return p + Vector3.new(0, math.sin(p.X*frequency)*math.cos(p.Z*frequency)*strength, 0)
+    elseif operation == "twist" then
+        local h = math.max(target.Size.Y*0.5, 0.001)
+        local angle = (p.Y/h)*strength
+        local c,s = math.cos(angle),math.sin(angle)
+        return Vector3.new(p.X*c-p.Z*s,p.Y,p.X*s+p.Z*c)
+    elseif operation == "taper" then
+        local h = math.max(target.Size.Y*0.5, 0.001)
+        local factor = math.max(0.05, 1 + strength*(p.Y/h))
+        return Vector3.new(p.X*factor,p.Y,p.Z*factor)
+    elseif operation == "inflate" then
+        if p.Magnitude < 1e-6 then return p end
+        return p + p.Unit*strength
+    elseif operation == "noise" then
+        local f=math.max(math.abs(frequency),0.0001)
+        return p + Vector3.new(math.noise(p.X*f,p.Y*f,p.Z*f),math.noise(p.X*f+19,p.Y*f,p.Z*f),math.noise(p.X*f,p.Y*f+37,p.Z*f))*strength
+    end
+    return p
+end
+if operation == "smooth" then
+    for pass=1,{iterations} do
+        local nextPositions={{}}
+        for _,id in ids do
+            local p=mesh:GetPosition(id)
+            local adjacent=mesh:GetAdjacentVertices(id)
+            if #adjacent>0 then
+                local avg=Vector3.zero
+                for _,other in adjacent do avg+=mesh:GetPosition(other) end
+                nextPositions[id]=p:Lerp(avg/#adjacent,math.clamp(strength,0,1))
+            else
+                nextPositions[id]=p
+            end
+        end
+        for id,p in nextPositions do mesh:SetPosition(id,p) end
+    end
+else
+    for _,id in ids do mesh:SetPosition(id,deform(mesh:GetPosition(id))) end
+end
+local baked=AS:CreateMeshPartAsync(Content.fromObject(mesh))
+target:ApplyMesh(baked)
+baked:Destroy()
+mesh:Destroy()
+print("MCP_MESH_DEFORMED",target:GetFullName(),"operation",operation,"vertices",#ids,"strength",strength)
+"#,
+            target=instance_path, strength=n(strength), frequency=n(frequency),
+            operation=operation, iterations=iterations);
+        let _ = lua_string; // The resolved path uses tree's JSON-quoted Luau-compatible segments.
+        self.mcp_run_luau(&json!({"code": code, "target": "edit", "timeout": 60.0}))
     }
 
     /// Builds native triangle geometry with EditableMesh, then creates a MeshPart.
