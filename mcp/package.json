@@ -1,18 +1,15 @@
 {
   "name": "rustudio-cloud-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
-  "description": "Render-hosted Streamable HTTP MCP relay for live Rustudio editor sessions",
+  "description": "Render-hosted Streamable HTTP MCP relay with Rustudio OAuth 2.1 approval",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test",
-    "check": "node --check src/index.js && node --check src/relay.js && node --check src/protocol.js"
-  },
-  "dependencies": {
-    "ws": "^8.18.3"
+    "test": "node --test ../scripts/mcp-relay.test.mjs",
+    "check": "node --check src/index.js && node --check ../scripts/mcp-relay.mjs && node --check ../scripts/mcp-relay.test.mjs"
   }
 }
