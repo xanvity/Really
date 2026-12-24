@@ -20,8 +20,8 @@ use tungstenite::Message;
 
 use super::server::{handle_message, ClientInfo, Job, ReplySink, ToolResult};
 
-pub const DEFAULT_RELAY_WS_URL: &str = "wss://web.rustudio.org/__mcp_ws";
-pub const DEFAULT_PUBLIC_ORIGIN: &str = "https://web.rustudio.org";
+pub const DEFAULT_RELAY_WS_URL: &str = "wss://rustudio-cloud-mcp.onrender.com/__mcp_ws";
+pub const DEFAULT_PUBLIC_ORIGIN: &str = "https://rustudio-cloud-mcp.onrender.com";
 
 /// Connection phase shown in the MCP top-bar button & panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
