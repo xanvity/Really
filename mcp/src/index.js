@@ -1,11 +1,11 @@
 import http from "node:http";
-import { RustudioRelay } from "./relay.js";
-import { validSessionId } from "./protocol.js";
+import { createMcpRelay } from "../../scripts/mcp-relay.mjs";
 
 const port = Number(process.env.PORT || 10000);
 const host = "0.0.0.0";
 
-const server = http.createServer(async (request, response) => {
+const relay = createMcpRelay();
+const server = http.createServer((request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
 
   if (request.method === "GET" && url.pathname === "/health") {
@@ -13,6 +13,7 @@ const server = http.createServer(async (request, response) => {
       ok: true,
       service: "rustudio-cloud-mcp",
       protocol: "MCP Streamable HTTP",
+      oauth: true,
       transport: "WebSocket relay",
       uptime_seconds: Math.floor(process.uptime())
     });
@@ -24,17 +25,12 @@ const server = http.createServer(async (request, response) => {
     return;
   }
 
-  const match = /^\/__mcp\/([a-f0-9]{16,64})$/i.exec(url.pathname);
-  if (match && validSessionId(match[1])) {
-    await relay.handleHttp(request, response, match[1]);
-    return;
-  }
-
-  response.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-  response.end(JSON.stringify({ error: "Not found" }));
+  void relay.serveHttp(request, response);
 });
 
-const relay = new RustudioRelay(server);
+server.on("upgrade", (request, socket, head) => {
+  relay.handleUpgrade(request, socket, head);
+});
 
 server.listen(port, host, () => {
   console.log(`Rustudio MCP relay listening on ${host}:${port}`);
