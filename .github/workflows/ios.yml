@@ -53,7 +53,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        timeout-minutes: 15
+        run: |
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen --version
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
 
       - name: Build iOS bundle
         env:
