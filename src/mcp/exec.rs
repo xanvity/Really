@@ -1202,8 +1202,8 @@ impl Editor {
     /// Generate a repeated native-instance assembly from one validated scene-node template.
     fn mcp_generate_geometry(&mut self, a: &J) -> R<ToolResult> {
         let pattern = req(a, "pattern")?;
-        if !["linear", "grid", "radial", "spiral", "helix", "staircase"].contains(&pattern) {
-            return Err("pattern must be linear, grid, radial, spiral, helix or staircase".into());
+        if !["linear", "grid", "radial", "spiral", "helix", "staircase", "curve"].contains(&pattern) {
+            return Err("pattern must be linear, grid, radial, spiral, helix, staircase or curve".into());
         }
         let count = a.get("count").and_then(J::as_u64).ok_or("count must be an integer")? as usize;
         if count == 0 || count > 1_000 {
@@ -1233,6 +1233,20 @@ impl Editor {
             return Err("spacing and radius must be positive finite numbers; rise must be finite".into());
         }
         let columns = a.get("columns").and_then(J::as_u64).unwrap_or(10).clamp(1, 100) as usize;
+        let curve_points: Option<[[f64; 3]; 4]> = if pattern == "curve" {
+            let raw = a.get("control_points").and_then(J::as_array)
+                .ok_or("curve pattern requires four control_points [[x,y,z], ...]")?;
+            if raw.len() != 4 {
+                return Err("curve pattern requires exactly four control_points".into());
+            }
+            let mut points = [[0.0; 3]; 4];
+            for (i, point) in raw.iter().enumerate() {
+                points[i] = vec3(Some(point), [0.0; 3], &format!("control_points[{i}]"))?;
+            }
+            Some(points)
+        } else {
+            None
+        };
         let base_transform = template.get("transform").and_then(J::as_object);
         let base_pos = vec3(base_transform.and_then(|t| t.get("position")), [0.0, 0.0, 0.0], "template.transform.position")?;
         let base_rot = vec3(base_transform.and_then(|t| t.get("rotation")), [0.0, 0.0, 0.0], "template.transform.rotation")?;
@@ -1261,6 +1275,22 @@ impl Editor {
                     (angle.cos() * r, i as f64 * rise, angle.sin() * r, angle.to_degrees() + 90.0)
                 }
                 "staircase" => (i as f64 * spacing, i as f64 * rise, 0.0, 0.0),
+                "curve" => {
+                    let p = curve_points.expect("validated curve points");
+                    let t = if count <= 1 { 0.0 } else { i as f64 / (count - 1) as f64 };
+                    let u = 1.0 - t;
+                    let point = std::array::from_fn::<_, 3, _>(|axis| {
+                        u*u*u*p[0][axis] + 3.0*u*u*t*p[1][axis]
+                            + 3.0*u*t*t*p[2][axis] + t*t*t*p[3][axis]
+                    });
+                    let tangent = std::array::from_fn::<_, 3, _>(|axis| {
+                        3.0*u*u*(p[1][axis]-p[0][axis])
+                            + 6.0*u*t*(p[2][axis]-p[1][axis])
+                            + 3.0*t*t*(p[3][axis]-p[2][axis])
+                    });
+                    let yaw = tangent[0].atan2(tangent[2]).to_degrees();
+                    (point[0] - center[0], point[1] - center[1], point[2] - center[2], yaw)
+                }
                 _ => unreachable!(),
             };
             let mut node = template.clone();
