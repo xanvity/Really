@@ -75,6 +75,8 @@ impl Editor {
             "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
             "validate_scripts" => self.mcp_validate_scripts(a, false).map(Into::into),
             "diagnose_place" => self.mcp_validate_scripts(a, true).map(Into::into),
+            "find_references" => self.mcp_find_references(a).map(Into::into),
+            "inspect_script_context" => self.mcp_inspect_script_context(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
@@ -739,6 +741,112 @@ impl Editor {
             "truncated": total_findings > findings.len(),
             "findings": findings,
             "note": if audit { "Heuristic warnings are review signals, not confirmed runtime defects. Run Play tests and inspect Output for runtime behavior." } else { "Compilation checks syntax/compiler diagnostics only; it does not prove runtime behavior." }
+        })))
+    }
+
+    fn mcp_find_references(&self, a: &J) -> R<ToolResult> {
+        let symbol = req(a, "symbol")?;
+        if symbol.len() > 128 || symbol.is_empty() {
+            return Err("symbol must contain 1–128 characters".into());
+        }
+        let mut chars = symbol.chars();
+        let first = chars.next().ok_or("symbol is empty")?;
+        if !(first == '_' || first.is_ascii_alphabetic())
+            || !chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+        {
+            return Err("symbol must be one Luau identifier (letters, digits and underscores; cannot start with a digit)".into());
+        }
+        let root = self.mcp_resolve(s(a, "path").unwrap_or("game"))?;
+        let limit = num(a, "limit").map_or(200, |n| n.clamp(1.0, 2000.0) as usize);
+        let mut matches = Vec::new();
+        let mut total = 0usize;
+        for inst in self.game.doc.dom.descendants() {
+            let r = inst.referent();
+            if r != root && !self.game.doc.is_ancestor(root, r) {
+                continue;
+            }
+            if !rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
+                continue;
+            }
+            let Some(Variant::String(src)) = self.game.doc.prop(r, "Source") else { continue };
+            let path = tree::path(&self.game.doc, r);
+            for (index, line) in src.lines().enumerate() {
+                let mut from = 0usize;
+                while from < line.len() {
+                    let Some(found) = line[from..].find(symbol) else { break };
+                    let start = from + found;
+                    let end = start + symbol.len();
+                    let before = line[..start].chars().next_back();
+                    let after = line[end..].chars().next();
+                    let ident = |c: Option<char>| c.is_some_and(|c| c == '_' || c.is_ascii_alphanumeric());
+                    if !ident(before) && !ident(after) {
+                        total += 1;
+                        if matches.len() < limit {
+                            matches.push(json!({
+                                "path": path,
+                                "line": index + 1,
+                                "column": start + 1,
+                                "snippet": line.trim().chars().take(300).collect::<String>()
+                            }));
+                        }
+                    }
+                    from = end;
+                }
+            }
+        }
+        Ok(ToolResult::json(&json!({
+            "symbol": symbol,
+            "scope": tree::path(&self.game.doc, root),
+            "matches_returned": matches.len(),
+            "matches_total": total,
+            "truncated": total > matches.len(),
+            "matches": matches,
+            "note": "Identifier matching is lexical and case-sensitive; comments and strings are included."
+        })))
+    }
+
+    fn mcp_inspect_script_context(&self, a: &J) -> R<ToolResult> {
+        let r = self.mcp_resolve(req(a, "path")?)?;
+        let inst = self.game.doc.dom.get_by_ref(r).ok_or("gone")?;
+        if !rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
+            return Err(format!("{} is a {}, not a script", tree::path(&self.game.doc, r), inst.class));
+        }
+        let Some(Variant::String(src)) = self.game.doc.prop(r, "Source") else {
+            return Err("Script Source is unavailable".into());
+        };
+        let mut services = Vec::new();
+        let mut requires = Vec::new();
+        let mut remotes = Vec::new();
+        let mut markers = Vec::new();
+        for (index, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            let line_no = index + 1;
+            if trimmed.contains("GetService(") {
+                services.push(json!({"line":line_no,"code":trimmed.chars().take(240).collect::<String>()}));
+            }
+            if trimmed.contains("require(") {
+                requires.push(json!({"line":line_no,"code":trimmed.chars().take(240).collect::<String>()}));
+            }
+            if ["FireServer(", "InvokeServer(", "OnServerEvent", "OnServerInvoke",
+                "FireClient(", "FireAllClients(", "InvokeClient(", "OnClientEvent"]
+                .iter().any(|needle| trimmed.contains(needle))
+            {
+                remotes.push(json!({"line":line_no,"code":trimmed.chars().take(240).collect::<String>()}));
+            }
+            if trimmed.contains("TODO") || trimmed.contains("FIXME") {
+                markers.push(json!({"line":line_no,"code":trimmed.chars().take(240).collect::<String>()}));
+            }
+        }
+        Ok(ToolResult::json(&json!({
+            "path": tree::path(&self.game.doc, r),
+            "class": inst.class.as_str(),
+            "lines": src.lines().count(),
+            "bytes": src.len(),
+            "services": services,
+            "requires": requires,
+            "remote_and_event_calls": remotes,
+            "todo_markers": markers,
+            "note": "Static source inspection only. It does not resolve dynamic require expressions or prove that referenced instances exist or events connect at runtime."
         })))
     }
 
