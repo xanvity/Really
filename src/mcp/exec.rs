@@ -884,6 +884,31 @@ impl Editor {
         Ok(ToolResult::text(format!("Wrote {lines} lines to {}{live}", tree::path(&self.game.doc, r))))
     }
 
+    fn mcp_scene_properties(class: &str, node: &J) -> R<Vec<(String, Variant)>> {
+        let mut raw = node.get("properties")
+            .and_then(J::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(transform) = node.get("transform") {
+            let transform = transform.as_object().ok_or("transform must be an object")?;
+            for (key, property) in [("position", "Position"), ("rotation", "Orientation"), ("size", "Size")] {
+                if let Some(value) = transform.get(key) {
+                    if raw.contains_key(property) {
+                        return Err(format!("Use either transform.{key} or properties.{property}, not both"));
+                    }
+                    raw.insert(property.to_owned(), value.clone());
+                }
+            }
+            for key in transform.keys() {
+                if !["position", "rotation", "size"].contains(&key.as_str()) {
+                    return Err(format!("Unknown transform field {key:?}; use position, rotation or size"));
+                }
+            }
+        }
+        let (props, _) = Self::mcp_resolve_props(class, &raw)?;
+        Ok(props)
+    }
+
     fn mcp_scene_node(node: &J, depth: usize, count: &mut usize) -> R<crate::project::Snap> {
         if depth > 64 {
             return Err("Scene depth exceeds the 64-level limit".into());
@@ -899,9 +924,9 @@ impl Editor {
         if crate::project::is_service(class) || class == "DataModel" {
             return Err(format!("{class} can't be created as a scene node"));
         }
-        let empty = serde_json::Map::new();
-        let raw_props = node.get("properties").and_then(J::as_object).unwrap_or(&empty);
-        let (props, rename) = Self::mcp_resolve_props(class, raw_props)?;
+        let raw_props = node.get("properties").and_then(J::as_object);
+        let rename = raw_props.and_then(|p| p.get("Name")).and_then(J::as_str).map(str::to_owned);
+        let props = Self::mcp_scene_properties(class, node)?;
         let name = s(node, "name").map(str::to_owned).or(rename).unwrap_or_else(|| class.to_owned());
         if name.trim().is_empty() || name.len() > 128 {
             return Err("Every scene node name must contain 1–128 characters".into());
