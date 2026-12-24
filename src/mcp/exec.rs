@@ -105,6 +105,8 @@ impl Editor {
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "build_scene" => self.mcp_writable().and_then(|_| self.mcp_build_scene(a)).map(Into::into),
+            "generate_geometry" => self.mcp_writable().and_then(|_| self.mcp_generate_geometry(a)).map(Into::into),
+            "analyze_model_quality" => self.mcp_analyze_model_quality(a).map(Into::into),
             "inspect_geometry" => self.mcp_inspect_geometry(a).map(Into::into),
             "batch_set_properties" => self.mcp_writable().and_then(|_| self.mcp_batch_set_properties(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
@@ -1194,6 +1196,180 @@ impl Editor {
             "id": tree::id(r),
             "instances_created": created,
             "undo": "The complete scene was inserted as one undoable operation."
+        })))
+    }
+
+    /// Generate a repeated native-instance assembly from one validated scene-node template.
+    fn mcp_generate_geometry(&mut self, a: &J) -> R<ToolResult> {
+        let pattern = req(a, "pattern")?;
+        if !["linear", "grid", "radial", "spiral", "helix", "staircase"].contains(&pattern) {
+            return Err("pattern must be linear, grid, radial, spiral, helix or staircase".into());
+        }
+        let count = a.get("count").and_then(J::as_u64).ok_or("count must be an integer")? as usize;
+        if count == 0 || count > 1_000 {
+            return Err("count must be between 1 and 1,000".into());
+        }
+        let template = a.get("template").ok_or("template must be a scene-node object")?;
+        let class = req(template, "class")?;
+        if !rustudio_core::doc::is_a(class, "BasePart") && class != "Model" {
+            return Err("template root must be a BasePart or Model".into());
+        }
+        let vec3 = |value: Option<&J>, fallback: [f64; 3], label: &str| -> R<[f64; 3]> {
+            let Some(value) = value else { return Ok(fallback) };
+            let values = value.as_array().ok_or_else(|| format!("{label} must be [x,y,z]"))?;
+            if values.len() != 3 { return Err(format!("{label} must contain exactly 3 numbers")); }
+            let mut out = [0.0; 3];
+            for (i, v) in values.iter().enumerate() {
+                out[i] = v.as_f64().ok_or_else(|| format!("{label}[{i}] must be a number"))?;
+                if !out[i].is_finite() { return Err(format!("{label}[{i}] must be finite")); }
+            }
+            Ok(out)
+        };
+        let center = vec3(a.get("center"), [0.0, 0.0, 0.0], "center")?;
+        let spacing = num(a, "spacing").unwrap_or(4.0);
+        let radius = num(a, "radius").unwrap_or(12.0);
+        let rise = num(a, "rise").unwrap_or(1.0);
+        if !spacing.is_finite() || spacing <= 0.0 || !radius.is_finite() || radius <= 0.0 || !rise.is_finite() {
+            return Err("spacing and radius must be positive finite numbers; rise must be finite".into());
+        }
+        let columns = a.get("columns").and_then(J::as_u64).unwrap_or(10).clamp(1, 100) as usize;
+        let base_transform = template.get("transform").and_then(J::as_object);
+        let base_pos = vec3(base_transform.and_then(|t| t.get("position")), [0.0, 0.0, 0.0], "template.transform.position")?;
+        let base_rot = vec3(base_transform.and_then(|t| t.get("rotation")), [0.0, 0.0, 0.0], "template.transform.rotation")?;
+        if let Some(props) = template.get("properties").and_then(J::as_object) {
+            if props.contains_key("Position") || props.contains_key("Orientation") {
+                return Err("Put template Position and Orientation in template.transform, not template.properties, so generated placements can be applied safely".into());
+            }
+        }
+        let parent = match s(a, "parent") {
+            Some(path) => self.mcp_resolve(path)?,
+            None => self.game.doc.workspace().ok_or("no Workspace")?,
+        };
+        let mut children = Vec::with_capacity(count);
+        let mut total = 1usize;
+        for i in 0..count {
+            let (dx, dy, dz, yaw) = match pattern {
+                "linear" => (i as f64 * spacing, 0.0, 0.0, 0.0),
+                "grid" => ((i % columns) as f64 * spacing, 0.0, (i / columns) as f64 * spacing, 0.0),
+                "radial" => {
+                    let angle = std::f64::consts::TAU * i as f64 / count as f64;
+                    (angle.cos() * radius, 0.0, angle.sin() * radius, angle.to_degrees() + 90.0)
+                }
+                "spiral" | "helix" => {
+                    let angle = std::f64::consts::TAU * i as f64 / 12.0;
+                    let r = if pattern == "spiral" { radius + i as f64 * spacing / 12.0 } else { radius };
+                    (angle.cos() * r, i as f64 * rise, angle.sin() * r, angle.to_degrees() + 90.0)
+                }
+                "staircase" => (i as f64 * spacing, i as f64 * rise, 0.0, 0.0),
+                _ => unreachable!(),
+            };
+            let mut node = template.clone();
+            let object = node.as_object_mut().ok_or("template must be an object")?;
+            let transform = object.entry("transform").or_insert_with(|| json!({}));
+            let transform = transform.as_object_mut().ok_or("template.transform must be an object")?;
+            transform.insert("position".into(), json!([
+                center[0] + base_pos[0] + dx,
+                center[1] + base_pos[1] + dy,
+                center[2] + base_pos[2] + dz
+            ]));
+            transform.insert("rotation".into(), json!([
+                base_rot[0], base_rot[1] + yaw, base_rot[2]
+            ]));
+            children.push(Self::mcp_scene_node(&node, 1, &mut total)?);
+        }
+        let root = crate::project::Snap {
+            name: s(a, "name").unwrap_or("GeneratedGeometry").to_owned(),
+            class: "Model".to_owned(),
+            props: Vec::new(),
+            children,
+            origin: None,
+            keep_unknowns: false,
+            dom: None,
+        };
+        let created = crate::project::count(&root);
+        let r = project_apply::create(&mut self.game.doc, parent, &root)?;
+        let path = tree::path(&self.game.doc, r);
+        self.mcp_flush_live_edits();
+        Ok(ToolResult::json(&json!({
+            "path": path,
+            "id": tree::id(r),
+            "pattern": pattern,
+            "copies": count,
+            "instances_created": created,
+            "undo": "The complete generated assembly is one undoable operation.",
+            "placement": "World-space positions relative to center; radial and helix copies face outward."
+        })))
+    }
+
+    /// Static model health audit; AABB overlaps are deliberately reported as candidates.
+    fn mcp_analyze_model_quality(&self, a: &J) -> R<ToolResult> {
+        let root = self.mcp_resolve(req(a, "path")?)?;
+        let path = tree::path(&self.game.doc, root);
+        let top = a.get("top").and_then(J::as_u64).unwrap_or(20).clamp(1, 100) as usize;
+        let overlap_limit = a.get("overlap_limit").and_then(J::as_u64).unwrap_or(30).min(100) as usize;
+        let mut parts = Vec::<(String, [f32; 3], [f32; 3], f32)>::new();
+        let mut classes = std::collections::BTreeMap::<String, usize>::new();
+        let mut anchored = 0usize;
+        let mut unanchored = 0usize;
+        let mut collidable = 0usize;
+        let mut non_collidable = 0usize;
+        let mut transparent = 0usize;
+        let mut scripts = 0usize;
+        for item in self.game.doc.dom.descendants() {
+            let r = item.referent();
+            if r != root && !self.game.doc.is_ancestor(root, r) { continue; }
+            *classes.entry(item.class.to_string()).or_default() += 1;
+            if rustudio_core::doc::is_a(item.class.as_str(), "LuaSourceContainer") {
+                scripts += 1;
+            }
+            if !rustudio_core::doc::is_a(item.class.as_str(), "BasePart") { continue; }
+            if matches!(item.properties.get(&"Anchored".into()), Some(Variant::Bool(true))) { anchored += 1; } else { unanchored += 1; }
+            if matches!(item.properties.get(&"CanCollide".into()), Some(Variant::Bool(true))) { collidable += 1; } else { non_collidable += 1; }
+            if matches!(item.properties.get(&"Transparency".into()), Some(Variant::Float32(v)) if *v > 0.0) { transparent += 1; }
+            if let Some((lo, hi)) = crate::toolbox::insert::aabb(&self.game.doc.dom, &[r]) {
+                let size = hi - lo;
+                let volume = (size.x.max(0.0) * size.y.max(0.0) * size.z.max(0.0));
+                parts.push((tree::path(&self.game.doc, r), lo.to_array(), hi.to_array(), volume));
+            }
+        }
+        let mut largest = parts.clone();
+        largest.sort_by(|a, b| b.3.total_cmp(&a.3));
+        largest.truncate(top);
+        let mut overlaps = Vec::new();
+        if overlap_limit > 0 && parts.len() <= 1_000 {
+            'pairs: for i in 0..parts.len() {
+                for j in (i + 1)..parts.len() {
+                    let (alo, ahi) = (parts[i].1, parts[i].2);
+                    let (blo, bhi) = (parts[j].1, parts[j].2);
+                    let dx = (ahi[0].min(bhi[0]) - alo[0].max(blo[0])).max(0.0);
+                    let dy = (ahi[1].min(bhi[1]) - alo[1].max(blo[1])).max(0.0);
+                    let dz = (ahi[2].min(bhi[2]) - alo[2].max(blo[2])).max(0.0);
+                    let intersection = dx * dy * dz;
+                    let smaller = parts[i].3.min(parts[j].3);
+                    if intersection > 0.001 && smaller > 0.001 && intersection / smaller > 0.80 {
+                        overlaps.push(json!({"a":parts[i].0,"b":parts[j].0,"intersection_volume":intersection,"smaller_part_overlap_ratio":intersection/smaller}));
+                        if overlaps.len() >= overlap_limit { break 'pairs; }
+                    }
+                }
+            }
+        }
+        let bounds = crate::toolbox::insert::aabb(&self.game.doc.dom, &[root]).map(|(lo, hi)| json!({
+            "min": lo.to_array(), "max": hi.to_array(), "size": (hi-lo).to_array(), "center": ((lo+hi)*0.5).to_array()
+        }));
+        Ok(ToolResult::json(&json!({
+            "path": path,
+            "class_counts": classes,
+            "parts_measured": parts.len(),
+            "anchored_parts": anchored,
+            "unanchored_parts": unanchored,
+            "collidable_parts": collidable,
+            "non_collidable_parts": non_collidable,
+            "transparent_parts": transparent,
+            "script_count": scripts,
+            "bounds_world": bounds,
+            "largest_parts_by_aabb_volume": largest.iter().map(|p| json!({"path":p.0,"aabb_volume":p.3})).collect::<Vec<_>>(),
+            "likely_duplicate_or_heavy_overlaps": overlaps,
+            "overlap_check": if parts.len() > 1_000 { "skipped: more than 1,000 parts" } else { "axis-aligned bounding-box heuristic; review candidates visually" }
         })))
     }
 
