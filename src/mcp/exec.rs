@@ -1320,7 +1320,7 @@ impl Editor {
             keep_unknowns: false,
             dom: None,
         };
-        let created = crate::project::count(&root);
+        let created = project_apply::count(&root);
         let r = project_apply::create(&mut self.game.doc, parent, &root)?;
         let path = tree::path(&self.game.doc, r);
         self.mcp_flush_live_edits();
