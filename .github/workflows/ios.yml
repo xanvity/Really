@@ -25,7 +25,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_INCREMENTAL: 0
+  # Keep Rust's incremental state in the runner cache between IPA builds.
+  CARGO_INCREMENTAL: 1
+  CARGO_PROFILE_RELEASE_INCREMENTAL: true
   BUILD_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'device' }}
 
 jobs:
@@ -40,7 +42,11 @@ jobs:
         with:
           targets: ${{ env.BUILD_TARGET == 'simulator' && 'aarch64-apple-ios-sim' || 'aarch64-apple-ios' }}
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache Rust build outputs and downloaded crates
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          cache-workspace-crates: true
 
       - name: Install XcodeGen
         run: brew install xcodegen
